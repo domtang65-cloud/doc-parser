@@ -80,3 +80,7 @@ def health():
 
 from app.api.documents import router as documents_router
 app.include_router(documents_router)
+
+from app.api.meta import router as meta_router
+app.include_router(meta_router)
+

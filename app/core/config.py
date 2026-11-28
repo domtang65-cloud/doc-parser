@@ -18,6 +18,9 @@ class AppConfig(BaseModel):
     max_file_size_mb: int = 50
     allowed_extensions: list[str] = [".pdf", ".docx", ".txt", ".xlsx"]
     max_pdf_pages: int = 200
+    database_url: str = (
+        "mysql+pymysql://docapp:docapp123@127.0.0.1:3306/docmeta?charset=utf8mb4"
+    )
 
 
 def _load_yaml(path: Path) -> dict:

@@ -11,3 +11,4 @@ allowed_extensions:
   - .txt
   - .xlsx
 max_pdf_pages: 200
+database_url: "mysql+pymysql://docapp:docapp123@127.0.0.1:3306/docmeta?charset=utf8mb4"
