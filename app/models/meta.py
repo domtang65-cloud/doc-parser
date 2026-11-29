@@ -3,12 +3,15 @@ from datetime import datetime
 
 from sqlalchemy import BigInteger, DateTime, Integer, String, func
 from sqlalchemy.orm import Mapped, mapped_column
-
+from sqlalchemy import Index
 from app.db.session import Base
 
 
 class DocumentMeta(Base):
     __tablename__ = "document_meta"
+    __table_args__ = (
+        Index("idx_dept_updated", "dept_code", "updated_at"),
+    )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     doc_key: Mapped[str] = mapped_column(String(255), unique=True, index=True)
