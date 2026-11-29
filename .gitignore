@@ -39,3 +39,6 @@ Thumbs.db
 
 # 测试文件不进仓库
 data/
+
+# curl 演练的响应体（含运行时 request_id）
+resp.json

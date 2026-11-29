@@ -13,10 +13,12 @@
 - 异常分层：对外是结构化 JSON + 人话提示，对内是带 `exc_info` 的完整堆栈
 - 质量门：解析出空文本直接 422（而不是静默返回空字符串），清洗率过低打 WARNING
 - 页数上限保护：超限截断并显式标记 `truncated`
+- 数据层：部门权限过滤在 SQL 里完成，越权数据不出库；导入靠唯一键 + `ON DUPLICATE KEY UPDATE` 保证幂等
+- 可观测性：停库返回 503 + `request_id`，表结构错误返回 500，堆栈只进日志
 
 ## 快速开始
 
-环境：Windows / macOS / Linux，Python 3.11。
+环境：Windows / macOS / Linux，Python 3.11.9；用到元数据入库时还需要 MySQL 8.4.5。建库、授权与备份见 `docs/db-runbook.md`。
 
 ```powershell
 git clone <your-repo-url> doc-parser
@@ -24,6 +26,7 @@ cd doc-parser
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1          # macOS / Linux: source .venv/bin/activate
 pip install -r requirements.txt
+python -m scripts.init_db             # 建表；可重复执行，只建缺失的表
 python -m uvicorn app.main:app --port 8000
 ```
 
@@ -129,6 +132,84 @@ DOCX 的 `blocks` 是按**类型分组**读取（先全部段落、再全部表�
 { "status": "ok", "service": "doc-parser", "version": "0.1.0" }
 ```
 
+注意：`/health` 是 liveness 探针，**不查数据库**。库挂了它仍然返回 200；要判断下游是否可用请调用下面的接口。
+
+### `GET /api/v1/meta/documents`
+
+按部门查询已入库文档，权限过滤直接写在 SQL 的 `WHERE dept_code = :dept` 里。
+
+| 查询参数 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| `dept` | str | 必填 | 部门代码，长度 1–16，如 `D001` |
+| `since` | date | `null` | 只返回该日期 00:00:00 之后更新的记录 |
+| `limit` | int | `50` | 1–200 |
+
+```powershell
+curl.exe -s "http://127.0.0.1:8000/api/v1/meta/documents?dept=D001&since=2026-02-01&limit=20"
+```
+
+真实响应（字段结构示意，`count` 与 `items` 长度一致）：
+
+```json
+{
+  "count": 1,
+  "items": [
+    {
+      "doc_key": "bulk/dept_0/doc_99996.pdf",
+      "filename": "doc_99996.pdf",
+      "dept_code": "D001",
+      "security_level": 1,
+      "status": "parsed",
+      "vector_id": null,
+      "updated_at": "2026-03-11T18:36:00"
+    }
+  ]
+}
+```
+
+| HTTP | `code` | 触发条件 |
+|---|---|---|
+| 422 | （FastAPI 默认的 `detail` 数组） | 参数校验失败：`dept` 为空/超长、`limit` 越界、`since` 不是日期 |
+| 500 | `INTERNAL_ERROR` | 表结构错误、SQL 写法错误等；堆栈只进日志 |
+| 503 | `DB_UNAVAILABLE` | 数据库连接/查询失败（如 MySQL 停服），响应带 `request_id`，提示稍后重试 |
+
+## 数据层
+
+### 库表结构
+
+| 表 | 用途 | 关键约束 |
+|---|---|---|
+| `document_meta` | 文档登记、解析状态、权限字段 | `uk_doc_key(doc_key)` 唯一键；`idx_dept_updated(dept_code, updated_at)` 联合索引 |
+| `sync_state` | 增量同步水位（单行 `id=1`） | `last_mtime` / `last_run_at` / `total_files` |
+
+`doc_key` 是文件的相对路径，代表**业务身份**，唯一键保证同一文件最多一条记录；`content_hash` 是文件内容的 SHA-256 指纹，代表**当前内容**，用来判断要不要重新解析。身份不变、指纹可变，两者不能合并。
+
+### 连接串
+
+在 `config/config.yaml` 的 `database_url`：
+
+```
+mysql+pymysql://<user>:<password>@127.0.0.1:3306/docmeta?charset=utf8mb4
+```
+
+引擎配置（见 `app/db/session.py`）：`pool_pre_ping=True` 取连接前先探活，`pool_recycle=3600` 小于 MySQL `wait_timeout`，`pool_size=5` + `max_overflow=10`。每个请求一个 Session，结束必关。仓库里存的是本机学习账号，生产环境应改成环境变量注入。
+
+### 初始化与同步命令
+
+一律在项目根目录用 `python -m scripts.xxx`（写成 `python scripts\xxx.py` 会报 `No module named 'app'`）：
+
+```powershell
+python -m scripts.init_db       # 建表，可重复执行
+python -m scripts.sync_docs     # 把 data/inbox 下的文件登记入库：幂等 + 水位 + 断点
+python -m scripts.seed_meta     # 可选：造 10 万行用于 EXPLAIN 实验
+python -m scripts.bench_query   # 可选：打印查询的 EXPLAIN 与中位耗时
+python -m pytest tests -q       # 17 个用例，测试库独立
+```
+
+### 时间口径
+
+`created_at` / `updated_at` 是 MySQL `DATETIME`，Python 侧用 `datetime.now()` 写入**不带时区的本地时间**。本机时区为 `+08:00`，接口用 `.isoformat()` 原样返回，所以形如 `2026-03-11T18:36:00`，末尾没有 `Z` 或 `+08:00`。跨时区部署要么统一服务器时区，要么改用带时区的时间类型。
+
 ## 配置
 
 `config/config.yaml`：
@@ -142,9 +223,10 @@ log_level: INFO
 max_file_size_mb: 50
 allowed_extensions: [".pdf", ".docx", ".txt", ".xlsx"]
 max_pdf_pages: 200
+database_url: "mysql+pymysql://<user>:<password>@127.0.0.1:3306/docmeta?charset=utf8mb4"
 ```
 
-环境变量可临时覆盖：`APP_LOG_LEVEL=DEBUG`、`APP_DEBUG=1`。
+（实际文件里是本机学习账号，部署时换成环境变量注入。）环境变量可临时覆盖：`APP_LOG_LEVEL=DEBUG`、`APP_DEBUG=1`。
 
 三条必须知道的行为（都踩过坑，见 `故障演练记录.md`）：
 
@@ -159,7 +241,14 @@ doc-parser/
 ├── app/
 │   ├── main.py              # 应用组装：中间件、异常处理、/health、挂路由
 │   ├── api/
-│   │   └── documents.py     # 接口层：白名单 → 流式限大小 → 调服务 → 临时文件清理
+│   │   ├── documents.py     # 接口层：白名单 → 流式限大小 → 调服务 → 临时文件清理
+│   │   └── meta.py          # 元数据查询：部门权限过滤在 SQL 层完成
+│   ├── db/
+│   │   └── session.py       # 连接池、SessionLocal、get_db
+│   ├── models/
+│   │   └── meta.py          # DocumentMeta / SyncState + 联合索引定义
+│   ├── repositories/
+│   │   └── meta_repo.py     # 所有 SQL 收在这里（查询 + 幂等 upsert）
 │   ├── services/
 │   │   ├── parsers.py       # 解析层：四种格式分发、逐页/逐 sheet、页数上限
 │   │   └── cleaner.py       # 清洗层：索引版 / 原文版双视图 + 可审计计数
@@ -171,21 +260,27 @@ doc-parser/
 │       └── retry.py         # 重试装饰器（指数退避 + 可配置异常类型）
 ├── config/config.yaml
 ├── samples/                 # 冒烟样本（正常 / 扫描件 / GBK 文本）
-├── tests/                   # 12 个用例：解析器 + 重试
+├── scripts/                 # init_db / sync_docs / seed_meta / bench_query / demo_injection
+├── docs/
+│   ├── 慢查询优化记录.md     # 10 万行实测：37.65ms → 0.86ms
+│   └── db-runbook.md        # 客户运维一页纸
+├── tests/                   # 17 个用例：解析器 + 重试 + 数据层
 ├── 故障演练记录.md           # 6 条人为故障的复现与加固记录
 └── requirements.txt
 ```
 
-分层原则：`api` 只处理 HTTP（读流、校验大小、临时目录），`services` 只处理格式与文本质量，`core` 提供配置 / 日志 / 异常这些横切能力。接口层不关心 PDF 怎么解析，服务层不关心 HTTP 状态码。
+分层原则：`api` 只处理 HTTP（读流、校验大小、临时目录），`services` 只处理格式与文本质量，`repositories` 独占 SQL，`core` 提供配置 / 日志 / 异常这些横切能力。接口层不写查询，服务层不关心 HTTP 状态码。
 
 ## 测试
 
 ```powershell
 python -m pytest tests -q
-# 12 passed in ~1.2s
+# 17 passed in ~2.8s
 ```
 
-覆盖：TXT 的 GBK 解码不花屏、PDF 正常路径、DOCX 段落与表格、控制字符与全角空格清洗、清洗率计算、非法后缀拒绝（6 条）；重试装饰器的“瞬时失败后成功 / 耗尽后抛最后异常 / 不吞未注册异常 / 首次成功不 sleep / 退避上限 / 保留函数元数据”（6 条）。
+覆盖：第一周 12 条（TXT 的 GBK 解码、PDF 正常路径、DOCX 段落与表格、控制字符与全角空格清洗、清洗率计算、非法后缀拒绝；重试装饰器的瞬时失败后成功 / 耗尽后抛最后异常 / 不吞未注册异常 / 首次成功不 sleep / 退避上限 / 保留函数元数据）；第二周 5 条数据层用例（部门过滤、空部门返回空、时间过滤、`limit` 截断、按更新时间倒序）。幂等 `upsert_document` 目前靠脚本实测（`rowcount`：插入 1 / 同值 1 / 改值 2）与演练 9 的 1062 验证，尚未固化成自动化用例。
+
+测试使用独立的 `docmeta_test` 库，每个用例在事务里跑完即回滚，夹具结束时 `drop_all`——主库数据不受影响。测试账号需要 `CREATE, DROP, INDEX` 权限（生产账号 `docmeta` 库只需 CRUD，两者权限策略不同）。
 
 双视图不变式 `clean_for_index(text_verbatim) == text` 与“空文本 → 422”目前靠接口实测验证（见 `故障演练记录.md`），尚未固化成自动化用例——这是下一步要补的。
 
@@ -211,6 +306,14 @@ NFKC 归一能让检索更准（全角标点折半角、`①`→`1`、`ﬁ`→`f
 
 `request_id` 需要出现在 service、cleaner、第三方库（httpx）的每一行日志里。用 `ContextVar` + 挂在 handler 上的 `Filter`，任何地方 `logger.info` 都自动带 rid，不用把它作为参数穿过五层函数。
 
+**为什么部门过滤写在 SQL 里**
+
+查询条件是 `WHERE dept_code = :dept`，越权数据从未离开数据库；若先 `SELECT *` 再在应用层过滤，任何一次漏写都会泄露全量，而且日志里看不出"本该被过滤"。注入实验也印证了参数化的差别：字符串拼接得到 3 行、参数化查询得到 0 行。
+
+**为什么停库返回 503 而不是 500**
+
+500 表示"我有 bug"，503 表示"我的下游暂时不可用，稍后重试可能恢复"。数据库连接类失败属于后者，所以单独捕获 `OperationalError` 映射成 503；表结构错误（`1146`，`ProgrammingError`）和唯一键冲突（`1062`，`IntegrityError`）仍是 500 —— 它们不会靠重试自愈，也不该被当成"数据库挂了"。两类异常都只回脱敏 JSON，完整堆栈进日志。
+
 ## 已知限制
 
 如实列出，也是下一步的改进清单（详细复现见 `故障演练记录.md`）：
@@ -223,6 +326,9 @@ NFKC 归一能让检索更准（全角标点折半角、`①`→`1`、`ﬁ`→`f
 - **单机、无鉴权、无并发限制**：解析在事件循环里同步执行，大文件会阻塞其他请求；生产化需要线程池 / 任务队列
 - **无 OCR**：扫描件（无文本层）目前只返回 422 并给出 `empty_page_ratio`
 - **DOCX 顺序失真**：段落与表格按类型分组返回，不是文档真实顺序；表格内容不进 `text`（详见 API 一节）
+- **水位不是正确性保证**：按 `mtime > last_mtime` 筛选，相同 mtime 的跨批次文件会被跳过（10 万行造数里实测 38 个重复 mtime）。挡重复的只有唯一键；彻底修需要复合游标 `(mtime, doc_key)` 并改表结构
+- **没有迁移工具**：`create_all` 不会给已存在的表补索引，换环境要手工执行 `CREATE INDEX`；再往上一步是 Alembic
+- **时间与账号**：时间是无时区的本地时间（本机 `+08:00`），跨时区部署要统一时区；`config.yaml` 里是本机学习账号，生产必须改成环境变量注入
 
 ## 故障演练记录
 
@@ -232,3 +338,5 @@ NFKC 归一能让检索更准（全角标点折半角、`①`→`1`、`ﬁ`→`f
 
 - 同一类“配置不可用”会走向两个极端：日志目录不可用是**启动即死**（fail-fast），配置文件被删是**静默降级**（更危险）
 - Windows 上 `::`（IPv6 通配）与 `127.0.0.1` 可以同时监听同一端口，做“端口被占用”验证时必须绑同一地址族
+
+数据库侧的三类故障（停库 `2003`、表改名 `1146`、唯一键冲突 `1062`）与对外响应的实测对比见 `docs/db-runbook.md`；索引优化的前后数字见 `docs/慢查询优化记录.md`。

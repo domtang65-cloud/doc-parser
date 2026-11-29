@@ -4,7 +4,7 @@ import uuid
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-
+from sqlalchemy.exc import OperationalError
 from app.core.config import settings
 from app.core.errors import AppError, ParseFailed
 from app.core.logger import setup_logging, request_id_var
@@ -51,6 +51,22 @@ async def handle_app_error(request: Request, exc: AppError):
             "details": exc.details,
             "request_id": rid,
         },
+    )
+
+
+@app.exception_handler(OperationalError)
+async def handle_db_down(request: Request, exc: OperationalError):
+    """数据库连接/查询失败 → 503，而不是让兜底 handler 回 500 堆栈"""
+    rid = getattr(request.state, "request_id", "-")
+    logger.exception("数据库不可用 [rid=%s]", rid)
+    return JSONResponse(
+        status_code=503,
+        content={
+            "code": "DB_UNAVAILABLE",
+            "message": "数据库暂时不可用，请稍后重试",
+            "request_id": rid,
+        },
+        headers={"X-Request-Id": rid},
     )
 
 
