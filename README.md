@@ -213,163 +213,22 @@ python -m pytest tests -q       # 17 个用例，测试库独立
 
 ## RAG 问答
 
-在解析服务之上，项目还实现了一条完整的本地 RAG（检索增强生成）问答链路：把文档切成带权限与溯源信息的块，用本地嵌入模型向量化后存入 Chroma；提问时做混合检索 + 重排，拼成带文件名和页码引用的答案。整条链路**断网可跑**——嵌入模型从本地缓存加载，生成环节用模板而非 LLM API。
+在解析服务之上还有一条本地 RAG 问答链路：文档切成带权限和页码的块 → 本地 BGE 模型向量化存入 Chroma → 提问时混合检索（向量 + BM25）并轻量重排 → 拼成带文件名和页码引用的答案。**断网可跑**（模型走本地缓存，生成用模板而非 LLM API），且部门权限在检索时就下推进查询，越权块不参与计算。
 
-这条链路按"解析 → 分块 → 嵌入 → 入库 → 检索 → 重排 → 生成"七环组织，每一环都是独立模块，可以单独替换（例如把生成模板换成 LLM、把规则重排换成 cross-encoder），接口边界不变。
+代码在 `app/rag/`，每环一个独立模块（分块 / 嵌入 / 向量库 / 检索 / 混合 / 重排 / 生成），可单独替换。自建 30 条评测集测得 Recall@3 从纯向量 0.8667 提升到混合检索 0.9333。
 
-### 环境与运行
+### 运行
 
-RAG 的重依赖单独放 `requirements-rag.txt`，不进主 `requirements.txt`——否则任何人 `pip install -r requirements.txt` 都要等 2GB 的 torch。
-
-```powershell
-pip install -r requirements-rag.txt       # chromadb / sentence-transformers / jieba / rank_bm25
-python -m scripts.chunk_sample            # 验证分块：打印块数、chunk_id、不同 chunk_size 的对比
-python -m scripts.ask "这份文档讲了什么"   # 完整问答：混合 + 重排 + 生成
-python -m scripts.ask "这份文档讲了什么" --dept D001   # 带部门权限过滤
-python -m scripts.eval_rag                # 跑评测集，打印三组 Recall@3
-```
-
-首次加载嵌入模型若环境无外网，设离线开关走本地缓存：
+RAG 的重依赖单独放 `requirements-rag.txt`，不进主 `requirements.txt`：
 
 ```powershell
-$env:HF_HUB_OFFLINE=1; $env:TRANSFORMERS_OFFLINE=1
+pip install -r requirements-rag.txt
+python -m scripts.ask "这份文档讲了什么"                    # 完整问答
+python -m scripts.ask "这份文档讲了什么" --dept D001        # 带部门权限过滤
+python -m scripts.eval_rag                                  # 跑评测集
 ```
 
-### 八环实现与选型
-
-| 环节 | 实现 | 关键文件 | 为什么这么做 |
-|---|---|---|---|
-| 解析 | PDF 逐页 / DOCX 段落 / TXT / XLSX，双视图 | `app/services/parsers.py` | 复用第一周成果，索引版 `text` 供入库 |
-| 分块 | 逐页切 400 字、重叠 60 字，带元数据 | `app/rag/chunker.py` | 逐页保证页码溯源准确；重叠防句子在边界被割断 |
-| 嵌入 | `BAAI/bge-small-zh-v1.5`，512 维，归一化 | `app/rag/embedder.py` | 本地中文句向量，体积小吃得下 |
-| 入库 | Chroma 本地持久化，HNSW cosine，upsert | `app/rag/vectorstore.py` | 零 Docker；同 chunk_id 覆盖即幂等 |
-| 检索 | 向量召回 + BM25 关键词召回，RRF 融合 | `app/rag/retriever.py`、`hybrid.py` | 语义相近与字面精确互补 |
-| 权限 | `where` 下推进向量库，检索时过滤 | `app/rag/retriever.py` | 越权块根本不参与相似度计算 |
-| 重排 | jieba 关键词覆盖度微调，权重 0.2 | `app/rag/reranker.py` | 只调顺序不增集合，可解释、零延迟 |
-| 生成 | 模板拼答案 + 引用，低分拒答 | `app/rag/generator.py` | 断网可演示；换成 LLM 时接口不变 |
-
-**每一环用了模型还是算法**——这是理解整条链路的关键，判据是"有没有训练出来的权重"：
-
-- **用模型（有权重）**：BGE 嵌入（文本→向量）、生成环的 LLM（本实现用模板替代）
-- **用算法/规则（无权重）**：HNSW + 余弦相似度、jieba + BM25 打分、RRF 融合、关键词覆盖度重排
-
-注意"检索"这一步内部还要拆开：**BGE 把问句变成向量是模型**，但**拿向量去 HNSW 里找近邻、算余弦是算法**。所以准确说法是"检索的编码用模型、匹配排序用算法"，而非笼统的"检索没用模型"。
-
-### 分块：逐页 + 重叠 + 自带元数据
-
-每个块是一个 `Chunk`，`chunk_id` 格式为 `doc_key:p{page}:c{seq}`（如 `samples/sample.pdf:p4:c2`），自带 `dept_code` / `security_level`（权限）、`page`（溯源）、`content_hash`（判断内容变没变、要不要重算向量）。
-
-逐页切而非整篇切，是因为**页码溯源必须准确**——整篇切完再映射回页会失真。重叠 60 字是防止一句话正好卡在块边界被切成两半。参数不是拍的，实测对比（`samples/sample.pdf`）：
-
-| chunk_size | 块数 | 平均字数 |
-|---|---|---|
-| 200 | 29 | 160 |
-| 400 | 16 | 285 |
-| 800 | 7 | 591 |
-
-选 400 作起点：`samples/sample.pdf` 16 块 + `samples/sample.docx` 13 块 = 库内 29 块。块太大一个块多主题、向量不聚焦；太小语义不全。`split_text` 对参数做了校验（`chunk_size > 0`、`0 <= overlap < chunk_size`），避免 overlap 非法导致死循环。
-
-### 嵌入：建库和查询走同一条编码路径
-
-`embed()` 用 `@lru_cache(maxsize=1)` 保证模型只加载一次：
-
-```python
-def embed(texts: list[str]) -> list[list[float]]:
-    return _model().encode(texts, normalize_embeddings=True).tolist()
-```
-
-建库时 `upsert_chunks()` 对 29 个块批量调用 `embed()`，查询时 `search()` 对 1 个问句调用 `embed()`——**同一个函数、同一个模型、同一个 512 维向量空间**。必须同模型，否则向量落在不同空间，余弦相似度失去意义。唯一区别是批量 vs 单条、离线 vs 在线。
-
-BGE 与词级向量（Word2Vec / `nn.Embedding`）的区别：`word2vec` 是一个词一个静态向量，整段文本要靠手动 `mean(dim=1)` 平均成句向量，丢语序和一词多义；BGE 是句级动态向量，把整块读进 BERT 类模型输出一个向量，解决一词多义。BGE 属于智源 BAAI 的系列模型，本项目用的是**嵌入**型号 `bge-small-zh-v1.5`；`bge-reranker-*` 是同系列的**重排**型号（cross-encoder），本项目**没有用**——两者同名但用途完全不同，别混。
-
-### 入库：Chroma 本地持久化
-
-`PersistentClient(path="data/chroma")` 把库和向量落在本机目录，`data/` 已在 `.gitignore` 排除。集合创建时指定 HNSW 距离度量：
-
-```python
-configuration={"hnsw": {"space": "cosine"}}
-```
-
-必须用 `configuration`（Chroma 1.x 写法），旧的 `metadata={"hnsw:space": ...}` 已弃用；且集合一旦建成 space 改不回来，默认成 l2 会让 `similarity = 1 - distance` 的语义整体偏掉。写入用 `col.upsert()`：同一个 `chunk_id` 重复写会覆盖，不产生重复块——与第二周 SQL 的 `ON DUPLICATE KEY UPDATE` 是同一个幂等思想，判断权交给存储层。
-
-### 检索：混合召回 + RRF 融合
-
-两路并行召回：
-
-- **向量路** `search()`：问句经 BGE 编码后，Chroma HNSW 找近邻，`similarity = 1 - 余弦距离`。负责"意思相近"。
-- **关键词路** `bm25_search()`：jieba 分词后 `BM25Okapi` 按词频打分，负责"字面精确命中"——`find`、`lower`、`FineBI` 这类型号、函数名、条款号，向量往往觉得"意思相近"却排不准，BM25 靠精确词频补上。
-
-**为什么用 BM25 而不是 TF-IDF**：BM25 是 TF-IDF 的工程改良版，多三个修正——词频饱和（`tf(k1+1)/(tf+k1)`，出现几次后边际收益递减，防堆词）、长度归一化（按 `b` 惩罚长文档，防长块霸榜）、负 IDF 下限（`epsilon=0.25×平均IDF`，防高频词得负分）。三个参数从 `rank_bm25` 源码核对为 `k1=1.5, b=0.75`。本项目的块长度差异大（160~591 字），长度归一化正好有用。
-
-**为什么融合用 RRF 而不是分数相加**：余弦分在 0~1、BM25 原始分 0~10+，量纲完全不同，硬相加要先归一化，而归一化系数又是个要调的超参——最后变成拍脑袋。RRF 只用**名次**：
-
-```python
-score += 1.0 / (RRF_K + rank)   # RRF_K = 60
-```
-
-名次两路天然可比，是被工业界广泛验证的成熟做法。同一块两路都命中时，两个 `1/(K+rank)` 会**累加**——这是强相关信号，不能去重删掉一份。融合后归一到 0~1（两路都排第一 = 1.0，单路第一 = 0.5），便于后续阈值处理。
-
-### 权限过滤：下推进 `where`，而非检索后过滤
-
-`search_with_permission()` 把权限条件直接写进 Chroma 查询：
-
-```python
-where={"$and": [
-    {"dept_code": dept_code},
-    {"security_level": {"$lte": max_security_level}},
-]}
-```
-
-不符合条件的块**根本不参与相似度计算**。错误做法是"先查 top10 再在 Python 里删无权限块"——同口径实测（两边都取 top10）：
-
-| 部门 | 先查后滤 | 检索时过滤 | 召回损失 |
-|---|---|---|---|
-| D001 | 3 条 | 10 条 | 砍到 30% |
-| D002 | 7 条 | 10 条 | 砍到 30% |
-
-白丢召回名额是一层，漏删一处就泄露是另一层。注意做这类对照实验时两边 `top_k` 必须一致，否则"过滤后条数"会被 `n_results` 截断的假数冒充——初版手册就踩过这个坑，跑出"先查后滤反而更多"的反转结论。
-
-### 重排：规则微调，不是重排模型
-
-`rerank()` 用 jieba 把问句切词，看每个候选块覆盖了多少词，作为微调分：
-
-```python
-coverage = covered / len(terms)                    # 0~1
-rerank_score = 0.8 * (归一化召回分) + 0.2 * coverage
-```
-
-覆盖度只占 20%——主分仍是召回分。若让关键词匹配盖过召回，那就不是重排，是拿字符串匹配重新排了一遍。代码注释里写死了这个边界。本项目**没有用 cross-encoder 重排模型**（如 `bge-reranker-v2-m3`）：CLI 冷启动已经约 23.6 秒，再叠逐对过模型会更慢；规则版足够演示"重排"这一环且可解释。上生产的取舍是换 cross-encoder 只对召回 top 十几条精排，并用 MRR / top1 准确率验证排序确实变好。
-
-### 生成：带引用的答案与拒答
-
-`build_answer()` 把 hits 拼成带编号的答案，`citations` 每条带 `filename` / `page` / `chunk_id` / `similarity`，答案能逐句回溯到原文页码。`_score_of()` 依次取 `similarity` / `rerank_score` / `score`，兼容纯向量和混合检索两种来源；低于 `min_similarity=0.3` 的块不算证据，全部不达标就返回"没有足够信息"。
-
-**已知边界（诚实保留）**：这个绝对阈值对相对分失效。RRF 归一化分和重排分天然落在 0.5~1.0，与绝对阈值 0.3 不同量纲——实测无关问句"量子计算机的创始人是谁"走混合+重排后 `similarity=0.931`，阈值调到 0.5 仍输出无关答案；"今天天气怎么样"混合后甚至拿到 1.0（两路恰好都把某块排第一）。这不是阈值调得不够高，是判据选错了。正确修法是用评测集标定阈值，或改用"top1 与次高分差"这类相对判据——本项目如实保留该 bad case，不硬调阈值掩盖它。
-
-### 评测：30 条评测集 + 三组 A/B
-
-自建 30 条评测集（`data/eval_set.json`，跨 `sample.pdf` D001 18 条 + `sample.docx` D002 12 条），每条标注标准答案块 `relevant_chunk_ids`。指标 `Recall@K` = 前 K 个召回块命中标准块的比例。`python -m scripts.eval_rag` 实测：
-
-| 方案 | Recall@3 | 换算 |
-|---|---|---|
-| ① 纯向量 `search` | 0.8667 | 26/30 |
-| ② 混合检索 `hybrid_search` | 0.9333 | 28/30 |
-| ③ 混合+重排 | 0.9333 | 28/30 |
-
-混合检索多捞回 2 条，靠的是 BM25 命中 `find` / `lower` 这类库内真实字面词——"语义 + 字面互补"的实证。**重排 Recall 持平**是预期的：重排只调顺序不增集合，Recall@3 这个二值判据对它不敏感，它的价值在排序质量（top1 准不准），要用 MRR / 人工看 top1 才量得出，这里不硬编一个提升。
-
-报数字必须带限定：**K=3、块总数=29、问题 30 条、三组都不带权限过滤**。规模小是诚实边界——29 个块的 Recall@3 天花板接近 1，A/B 差异容易被噪声吞掉；要更硬的数字就把更多样本入库把块数上到 50+。
-
-### 排查回答不准：逐层定位
-
-回答不准时按数据链路逐层定位，而不是一上来改模型：
-
-1. **知识缺失**：`col.get(ids=[chunk_id])` 确认答案块到底在不在库里——不在是入库问题，再调检索没用。
-2. **召回问题**：纯向量 / 混合检索 top-k 里有没有正确块——没有说明召回落了，考虑加字面通道或改分块。
-3. **排序问题**：重排前后正确块的位次——召回了但没进 top-k，是排序要调。
-4. **生成问题**：正确块进了候选但答案没引它——看 `evidence` 和阈值，是不是被当成低分滤掉了。
-
-入口的 Query 改写（口语化、指代消解）本链路**没有实现**——当前样本问题都用了库内字面词，不需要改写；上线遇到口语化提问再加这一层。
+无外网时设 `$env:HF_HUB_OFFLINE=1; $env:TRANSFORMERS_OFFLINE=1` 走本地模型缓存。
 
 ## 配置
 
@@ -490,8 +349,6 @@ NFKC 归一能让检索更准（全角标点折半角、`①`→`1`、`ﬁ`→`f
 ## 已知限制
 
 如实列出，也是下一步的改进清单（详细复现见 `故障演练记录.md`）：
-
-**RAG 侧的边界**（详见上文"RAG 问答"一节）：规则重排未用 cross-encoder、拒答绝对阈值对相对分失效、无 Query 改写、评测样本仅 30 条 / 29 块。这些是诚实保留的已知边界，不是遗漏。
 
 - **配置缺失时静默降级**：`debug` 默认 `true`，配置被删后服务照常启动、`/health` 仍 `ok`，外部看不出异常
 - **数值配置无下限校验**：`max_file_size_mb: 0` 会让所有上传 413，但服务照常启动
