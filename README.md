@@ -1,25 +1,28 @@
 # doc-parser
 
-一个把 **PDF / DOCX / TXT / XLSX** 解析成结构化文本的 FastAPI 服务：上传一个文件，拿回可检索的正文、逐页溯源和一份可审计的清洗指标。
+一个本地可跑的**文档智能服务**：多格式解析 → 结构化入库与权限管理 → RAG 问答，三段串成闭环。全程不依赖外部 API——嵌入模型走本地缓存、答案用模板拼装，断网也能演示。
 
-面向的典型场景是 RAG / 文档检索的入库前置：先把文件变成干净、可对齐原文的文本，再交给向量化或全文索引。
+面向私有化文档场景：既要拿到干净、可逐页溯源的正文，也要按部门管控谁能看哪些内容，还要能直接对文档提问、答案带文件名和页码引用。权限贯穿三段——解析后的元数据过滤、SQL 查询过滤、向量检索过滤，越权内容在每一层都不出门。
 
 ## 特性
 
+**解析层**
 - 四种格式统一出口：PDF（逐页）、DOCX（段落）、TXT（编码自动探测）、XLSX（逐 sheet）
 - **双视图**：`text` 供检索入库，`text_verbatim` 供溯源展示，两者可用不变式互相校验
-- 上传安全：后缀白名单 → 边读边计大小（不把大文件读进内存）→ 解析，三步顺序固定
+- 上传安全：后缀白名单 → 边读边计大小（不把大文件读进内存）→ 解析，三步顺序固定；空文本直接 422，超页数截断并标记 `truncated`
+
+**数据层**
+- 部门权限过滤写在 SQL 的 `WHERE` 里，越权数据不出库；唯一键 + `ON DUPLICATE KEY UPDATE` 保证导入幂等
 - 全链路 `request_id`：响应头、响应体、每一行日志都带同一个 rid
-- 异常分层：对外是结构化 JSON + 人话提示，对内是带 `exc_info` 的完整堆栈
-- 质量门：解析出空文本直接 422（而不是静默返回空字符串），清洗率过低打 WARNING
-- 页数上限保护：超限截断并显式标记 `truncated`
-- 数据层：部门权限过滤在 SQL 里完成，越权数据不出库；导入靠唯一键 + `ON DUPLICATE KEY UPDATE` 保证幂等
-- 可观测性：停库返回 503 + `request_id`，表结构错误返回 500，堆栈只进日志
-- RAG 问答：逐页分块 + 本地 BGE 嵌入 + Chroma 存储，向量与 BM25 混合召回用 RRF 融合，权限下推到检索时，答案带页码引用；断网可跑
+- 异常分层：对外脱敏 JSON + 人话提示，对内完整堆栈；停库返回 503、表结构错误返回 500
+
+**RAG 问答**
+- 逐页分块带权限和页码 → 本地 BGE 嵌入 → Chroma 存储 → 向量 + BM25 混合检索（RRF 融合）→ 轻量重排 → 带引用的答案
+- 权限在检索时下推到查询，越权块不参与相似度计算；自建 30 条评测集测得 Recall@3 从纯向量 0.8667 提升到混合检索 0.9333
 
 ## 快速开始
 
-环境：Windows / macOS / Linux，Python 3.11.9；用到元数据入库时还需要 MySQL 8.4.5。建库、授权与备份见 `docs/db-runbook.md`。
+环境：Windows / macOS / Linux，Python 3.11.9；元数据入库需要 MySQL 8.4.5，RAG 问答另需 `requirements-rag.txt`（见下文）。建库、授权与备份见 `docs/db-runbook.md`。
 
 ```powershell
 git clone <your-repo-url> doc-parser
@@ -31,7 +34,7 @@ python -m scripts.init_db             # 建表；可重复执行，只建缺失�
 python -m uvicorn app.main:app --port 8000
 ```
 
-确认起来：
+确认服务已起来：
 
 ```powershell
 curl.exe -s -w "`nHTTP=%{http_code}`n" http://127.0.0.1:8000/health
@@ -301,7 +304,7 @@ doc-parser/
 └── requirements-rag.txt     # RAG 重依赖（chromadb / torch 等）
 ```
 
-分层原则：`api` 只处理 HTTP（读流、校验大小、临时目录），`services` 只处理格式与文本质量，`repositories` 独占 SQL，`core` 提供配置 / 日志 / 异常这些横切能力。接口层不写查询，服务层不关心 HTTP 状态码。
+分层原则：`api` 只处理 HTTP（读流、校验大小、临时目录），`services` 只处理格式与文本质量，`repositories` 独占 SQL，`core` 提供配置 / 日志 / 异常这些横切能力，`rag` 是独立的检索层。接口层不写查询，服务层不关心 HTTP 状态码。
 
 ## 测试
 
@@ -314,7 +317,7 @@ python -m pytest tests -q
 
 测试使用独立的 `docmeta_test` 库，每个用例在事务里跑完即回滚，夹具结束时 `drop_all`——主库数据不受影响。测试账号需要 `CREATE, DROP, INDEX` 权限（生产账号 `docmeta` 库只需 CRUD，两者权限策略不同）。
 
-双视图不变式 `clean_for_index(text_verbatim) == text` 与“空文本 → 422”目前靠接口实测验证（见 `故障演练记录.md`），尚未固化成自动化用例——这是下一步要补的。
+双视图不变式 `clean_for_index(text_verbatim) == text` 与“空文本 → 422”目前靠接口实测验证（见 `故障演练记录.md`），尚未固化成自动化用例——这是下一步要补的。RAG 侧另有 30 条评测集的检索质量评测（`python -m scripts.eval_rag`），不在 pytest 套件内。
 
 ## 设计取舍
 
