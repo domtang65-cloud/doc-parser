@@ -28,9 +28,11 @@ samples/tmp_dirty.txt
 
 # 本地笔记（不随代码发布）
 错误本.md
-错误本_第二周.md
+错误本_*.md
 面试素材.md
 测试记录_*.md
+docs/RAG评测记录.md
+docs/RAG踩坑记录.md
 手册/
 
 # 系统文件
