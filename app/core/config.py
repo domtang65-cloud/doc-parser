@@ -38,3 +38,8 @@ if os.getenv("APP_LOG_LEVEL"):
     settings.log_level = os.getenv("APP_LOG_LEVEL")
 if os.getenv("APP_DEBUG"):
     settings.debug = os.getenv("APP_DEBUG") == "1"
+# 容器部署必填：容器里的 127.0.0.1 指容器自己，数据库在别处时必须覆盖。
+# 例：APP_DATABASE_URL=mysql+pymysql://user:pass@db:3306/docmeta?charset=utf8mb4
+# 必须在 session.py 的 create_engine 之前设置 —— 模块导入顺序保证了这一点。
+if os.getenv("APP_DATABASE_URL"):
+    settings.database_url = os.getenv("APP_DATABASE_URL")

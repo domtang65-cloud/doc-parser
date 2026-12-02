@@ -4,10 +4,12 @@ import uuid
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 from app.core.config import settings
 from app.core.errors import AppError, ParseFailed
 from app.core.logger import setup_logging, request_id_var
+from app.db.session import engine
 
 setup_logging()
 logger = logging.getLogger(__name__)
@@ -91,7 +93,36 @@ async def handle_unexpected(request: Request, exc: Exception):
 
 @app.get("/health")
 def health():
+    """Liveness：只证明进程活着，故意不查数据库。
+
+    库挂了它仍返回 200 —— 这是探针设计，不是疏漏。要判断下游是否可用，
+    用下面的 /ready。K8s/Docker 里两者分工：liveness 失败才重启容器，
+    readiness 失败只是摘流量，不该把容器重启掉。
+    """
     return {"status": "ok", "service": settings.name, "version": settings.version}
+
+
+@app.get("/ready")
+def ready():
+    """Readiness：真连一次库（SELECT 1），下游不可用返回 503。
+
+    放在这里而不是让全局 OperationalError handler 兜底，是因为探针要给
+    编排系统明确的 200/503，不夹带业务错误的 JSON 结构。
+    """
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+    except OperationalError as exc:
+        logger.warning("就绪探针失败：数据库不可用 %s", type(exc).__name__)
+        return JSONResponse(
+            status_code=503,
+            content={
+                "code": "DB_UNAVAILABLE",
+                "message": "数据库暂时不可用，请稍后重试",
+                "service": settings.name,
+            },
+        )
+    return {"status": "ready", "db": "ok", "service": settings.name}
 
 
 from app.api.documents import router as documents_router

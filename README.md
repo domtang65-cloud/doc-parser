@@ -136,7 +136,23 @@ DOCX 的 `blocks` 是按**类型分组**读取（先全部段落、再全部表�
 { "status": "ok", "service": "doc-parser", "version": "0.1.0" }
 ```
 
-注意：`/health` 是 liveness 探针，**不查数据库**。库挂了它仍然返回 200；要判断下游是否可用请调用下面的接口。
+注意：`/health` 是 liveness 探针，**不查数据库**。库挂了它仍然返回 200；要判断下游是否可用请用 `/ready`（真连库执行 `SELECT 1`，库不可用时返回 503）。编排系统里 liveness 失败才重启容器，readiness 失败只摘流量。
+
+### `GET /ready`
+
+```json
+{ "status": "ready", "db": "ok", "service": "doc-parser" }
+```
+
+数据库连不上时返回 `503`：
+
+```json
+{ "code": "DB_UNAVAILABLE", "message": "数据库暂时不可用，请稍后重试", "service": "doc-parser" }
+```
+
+> 容器部署必看：容器里的 `127.0.0.1` 指容器自己，不是宿主。要让数据层在容器内可用，必须通过环境变量覆盖连接串：
+> `APP_DATABASE_URL=mysql+pymysql://<user>:<password>@<db-host>:3306/docmeta?charset=utf8mb4`
+> 本仓库暂未提供 compose 编排，需要自己把 MySQL 起来并让地址可达——`docker run` 后 `/health` 返回 200 只说明进程活着，不代表数据层通。用 `/ready` 验证。
 
 ### `GET /api/v1/meta/documents`
 
@@ -407,3 +423,14 @@ curl -s http://127.0.0.1:8001/health                # 回到 200
 `docker images` 显示的镜像大小（实测 911MB）与 tar 大小（229MB）不是一个量级：前者是各层展开累加的虚拟大小，后者是实际层内容的压缩归档。验证 `save/load` 是否成功不靠比数字，靠 `rmi → load → run → /health 200` 这条闭环。
 
 > 这个镜像只打包了文档解析服务（主 `requirements.txt`）。RAG 的重依赖（chromadb / sentence-transformers）和模型权重体积大，没有打进容器——RAG 链路仍按上文的方式在开发环境里跑。
+
+**数据层的前提**：镜像里没有 MySQL，`config.yaml` 的默认连接串指向 `127.0.0.1:3306`——在容器里那就是容器自己。要启用元数据接口，必须启动时用 `APP_DATABASE_URL` 指向可达的数据库，并用 `/ready` 验证：
+
+```bash
+docker run -d --name docapp -p 8001:8000 \
+  -e APP_DATABASE_URL="mysql+pymysql://<user>:<password>@<db-host>:3306/docmeta?charset=utf8mb4" \
+  doc-parser:v1
+curl -s http://127.0.0.1:8001/ready      # {"status":"ready",...} 才算数据层可用
+```
+
+纯解析接口（`POST /api/v1/documents/parse`）不查库，不需要这一步。
