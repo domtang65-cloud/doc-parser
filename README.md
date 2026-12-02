@@ -300,8 +300,9 @@ doc-parser/
 │   └── db-runbook.md        # 客户运维一页纸
 ├── tests/                   # 17 个用例：解析器 + 重试 + 数据层
 ├── 故障演练记录.md           # 6 条人为故障的复现与加固记录
-├── requirements.txt         # 服务最小依赖
-└── requirements-rag.txt     # RAG 重依赖（chromadb / torch 等）
+├── Dockerfile              # 离线部署镜像定义（python:3.11-slim，8 行）
+├── requirements.txt        # 服务最小依赖
+└── requirements-rag.txt    # RAG 重依赖（chromadb / torch 等）
 ```
 
 分层原则：`api` 只处理 HTTP（读流、校验大小、临时目录），`services` 只处理格式与文本质量，`repositories` 独占 SQL，`core` 提供配置 / 日志 / 异常这些横切能力，`rag` 是独立的检索层。接口层不写查询，服务层不关心 HTTP 状态码。
@@ -375,3 +376,34 @@ NFKC 归一能让检索更准（全角标点折半角、`①`→`1`、`ﬁ`→`f
 - Windows 上 `::`（IPv6 通配）与 `127.0.0.1` 可以同时监听同一端口，做“端口被占用”验证时必须绑同一地址族
 
 数据库侧的三类故障（停库 `2003`、表改名 `1146`、唯一键冲突 `1062`）与对外响应的实测对比见 `docs/db-runbook.md`；索引优化的前后数字见 `docs/慢查询优化记录.md`。
+
+## 离线部署（Docker）
+
+面向客户内网无外网的场景：把服务连同依赖烘进镜像，导出成 tar 拷进去，`load` 后直接起，不需要在客户机上装 Python 或逐条 `pip install`。在 Rocky 9 虚拟机上实测走通了完整闭环。
+
+```bash
+docker build -t doc-parser:v1 .                    # Dockerfile 在项目根目录，约 215s
+docker save -o doc-parser_v1.tar doc-parser:v1     # 导出离线包，实测 229MB
+docker rmi doc-parser:v1                            # 删掉本地镜像，模拟干净机器
+docker load -i doc-parser_v1.tar                    # 从 tar 还原，不需要外网
+docker run -d --name docapp -p 8001:8000 doc-parser:v1
+curl -s http://127.0.0.1:8001/health                # {"status":"ok",...}
+```
+
+Dockerfile 基于 `python:3.11-slim`，先 `COPY requirements.txt` 再 `COPY app/`，让改代码时能复用装依赖的缓存层。`-p 8001:8000` 的左边是宿主端口、右边是容器端口——用 8001 是为了避开宿主机上已占用 8000 的服务；日志里 Uvicorn 仍显示监听 8000，那是容器内端口。
+
+**版本回滚**的前提是旧镜像还在：`save` 成 tar 就是把它留存下来，发新版出问题时切回旧 tag。
+
+```bash
+docker build -t doc-parser:v2 .                     # 假设这是出问题的新版本
+docker stop docapp && docker rm docapp
+docker run -d --name docapp -p 8001:8000 doc-parser:v2
+# 出问题 → 切回 v1
+docker stop docapp && docker rm docapp
+docker run -d --name docapp -p 8001:8000 doc-parser:v1
+curl -s http://127.0.0.1:8001/health                # 回到 200
+```
+
+`docker images` 显示的镜像大小（实测 911MB）与 tar 大小（229MB）不是一个量级：前者是各层展开累加的虚拟大小，后者是实际层内容的压缩归档。验证 `save/load` 是否成功不靠比数字，靠 `rmi → load → run → /health 200` 这条闭环。
+
+> 这个镜像只打包了文档解析服务（主 `requirements.txt`）。RAG 的重依赖（chromadb / sentence-transformers）和模型权重体积大，没有打进容器——RAG 链路仍按上文的方式在开发环境里跑。
