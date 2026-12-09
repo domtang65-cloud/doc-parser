@@ -1,8 +1,12 @@
-# doc-parser
+# DocGuard
 
-一个本地可跑的**文档智能服务**：多格式解析 → 结构化入库与权限管理 → RAG 问答，三段串成闭环。全程不依赖外部 API——嵌入模型走本地缓存、答案用模板拼装，断网也能演示。
+> 产品名 DocGuard，工程代号 / 仓库名仍为 `doc-parser`（代码里的 service name、Chroma 集合名、Docker 镜像名都保留，避免断链和数据失效）。
 
-面向私有化文档场景：既要拿到干净、可逐页溯源的正文，也要按部门管控谁能看哪些内容，还要能直接对文档提问、答案带文件名和页码引用。权限贯穿三段——解析后的元数据过滤、SQL 查询过滤、向量检索过滤，越权内容在每一层都不出门。
+一个面向**企业制度知识库**的本地可跑服务：多格式解析 → 结构化入库与权限管理 → RAG 问答 → 评测与鉴权，四段串成闭环。目标是让银行/大型企业的员工在多地区、多版本制度中，查到**当前有效且自己有权看**的那一份，答案带制度编号与页码引用。全程不依赖外部 API——嵌入模型走本地缓存、答案用模板拼装，断网也能演示。
+
+业务问题：同一制度按地区（全国/成都/上海/苏州）和版本（V1.0/V2.0/旧版/2025 年替代公告）有 100 份 PDF，名字相似内容不同，员工搜不到、搜到了分不清是否失效、敏感制度不该跨部门看。做法是解析入库 → 按部门+密级+版本下推过滤 → 带编号和页码引用回答，答案可溯源。权限贯穿全流程——解析后的元数据过滤、SQL 查询过滤、向量检索过滤，再加一层 JWT 定身份（不信任请求体里的部门字段），越权内容在每一层都不出门。场景细节见 [`场景设定.md`](场景设定.md)。
+
+**数据来源**：演示数据用 [Bank RAG Benchmark](https://github.com/sjtu-suzhou-ai-zhiwei-tech/bank-rag-benchmark)（上海交大苏州 AI 智维开源，CC BY 4.0），100 份 PDF（265 页 / 24.1MB，全量入库 798 块）+ 450 条标注评测案例，用于技术研究与教学。文档机构为基准测试构造的虚构机构，**不是真实银行业务制度**。
 
 ## 特性
 
@@ -13,12 +17,18 @@
 
 **数据层**
 - 部门权限过滤写在 SQL 的 `WHERE` 里，越权数据不出库；唯一键 + `ON DUPLICATE KEY UPDATE` 保证导入幂等
+- 每条文档带制度编号 / 版本 / 生效日期 / 文件状态（现行有效 / 已废止 / 替代说明 / 征求意见稿），状态写入 Chroma metadata 供版本实验按条件过滤
 - 全链路 `request_id`：响应头、响应体、每一行日志都带同一个 rid
 - 异常分层：对外脱敏 JSON + 人话提示，对内完整堆栈；停库返回 503、表结构错误返回 500
 
 **RAG 问答**
 - 逐页分块带权限和页码 → 本地 BGE 嵌入 → Chroma 存储 → 向量 + BM25 混合检索（RRF 融合）→ 轻量重排 → 带引用的答案
 - 权限在检索时下推到查询，越权块不参与相似度计算；自建 30 条评测集测得 Recall@3 从纯向量 0.8667 提升到混合检索 0.9333
+- 450 条真实 Benchmark 案例评测（平均 recall@5 **77.1%**、答案正确率 **70.9%**），并附版本识别三组 A/B 对照实验——结论是"只保留现行有效"反而掉分，详见 `docs/` 下评测记录
+
+**鉴权**
+- 登录接口签发 JWT（部门与权限级别写在 token 里），问答接口的身份只认 token，请求体伪造 `dept` 无效
+- 常量时间比较密码、显式限定签名算法、缺失 token 返回 401，配套 6 个 token 安全单测
 
 ## 快速开始
 
@@ -154,18 +164,45 @@ DOCX 的 `blocks` 是按**类型分组**读取（先全部段落、再全部表�
 > `APP_DATABASE_URL=mysql+pymysql://<user>:<password>@<db-host>:3306/docmeta?charset=utf8mb4`
 > 本仓库暂未提供 compose 编排，需要自己把 MySQL 起来并让地址可达——`docker run` 后 `/health` 返回 200 只说明进程活着，不代表数据层通。用 `/ready` 验证。
 
+### `POST /api/v1/login`
+
+用演示账号换取 access_token。账号密码在 `config/config.yaml` 的 `demo_users`（**仅本地演示，生产环境必须换成 bcrypt 哈希 + 环境变量注入**）。
+
+```powershell
+curl.exe -s -X POST "http://127.0.0.1:8000/api/v1/login" `
+  -H "Content-Type: application/json" `
+  -d '{"username":"zhangsan","password":"demo123"}'
+# {"access_token":"eyJ...","token_type":"bearer","user":{...}}
+```
+
+token 载荷带 `sub`（用户名）、`dept`、`level`。密码用 `compare_digest` 常量时间比较、签名算法显式限定为 HS256、解析时强制要求 `exp`/`sub` 字段。
+
+### `POST /api/v1/ask`
+
+按当前用户部门权限问答。**身份只认 token，请求体里塞 `dept` 无效**——`AskRequest` 只有 `query` / `top_k` 两个字段，伪造字段被 Pydantic 丢弃。
+
+```powershell
+curl.exe -s -X POST "http://127.0.0.1:8000/api/v1/ask" `
+  -H "Authorization: Bearer <access_token>" `
+  -H "Content-Type: application/json" `
+  -d '{"query":"对公账户开户需要哪些材料","top_k":5}'
+```
+
+响应含 `answer`、`citations`（文件名 + 页码 + 分数）与 `auth`（实际生效的用户身份，可用来核对伪造是否生效）。缺 token 返回 401 并带 `WWW-Authenticate: Bearer` 头。
+
 ### `GET /api/v1/meta/documents`
 
-按部门查询已入库文档，权限过滤直接写在 SQL 的 `WHERE dept_code = :dept` 里。
+**需要 Bearer token**。按 token 里的部门查询已入库文档，权限过滤直接写在 SQL 的 `WHERE dept_code = :dept` 里——查询参数里的伪造 `dept` 会被忽略。
 
 | 查询参数 | 类型 | 默认 | 说明 |
 |---|---|---|---|
-| `dept` | str | 必填 | 部门代码，长度 1–16，如 `D001` |
+| `doc_no` | str | `null` | 按制度编号精确查，如 `A34` |
 | `since` | date | `null` | 只返回该日期 00:00:00 之后更新的记录 |
 | `limit` | int | `50` | 1–200 |
 
 ```powershell
-curl.exe -s "http://127.0.0.1:8000/api/v1/meta/documents?dept=D001&since=2026-02-01&limit=20"
+curl.exe -s "http://127.0.0.1:8000/api/v1/meta/documents?since=2026-02-01&limit=20" `
+  -H "Authorization: Bearer <access_token>"
 ```
 
 真实响应（字段结构示意，`count` 与 `items` 长度一致）：
@@ -175,21 +212,29 @@ curl.exe -s "http://127.0.0.1:8000/api/v1/meta/documents?dept=D001&since=2026-02
   "count": 1,
   "items": [
     {
-      "doc_key": "bulk/dept_0/doc_99996.pdf",
-      "filename": "doc_99996.pdf",
-      "dept_code": "D001",
+      "doc_key": "bankrag_A01",
+      "filename": "A01_xxx_V3.0.pdf",
+      "dept_code": "D900",
       "security_level": 1,
-      "status": "parsed",
+      "status": "pending",
+      "doc_no": "A01",
+      "version": "V3.0",
+      "source": "bank_rag_benchmark",
+      "effective_date": "2025-01-01",
+      "file_status": "现行有效",
       "vector_id": null,
-      "updated_at": "2026-03-11T18:36:00"
+      "updated_at": "2026-12-09T18:36:00"
     }
   ]
 }
 ```
 
+注意 `status`（同步状态 pending）与 `file_status`（文件状态 现行有效/已废止）是两个不同字段，别混。
+
 | HTTP | `code` | 触发条件 |
 |---|---|---|
-| 422 | （FastAPI 默认的 `detail` 数组） | 参数校验失败：`dept` 为空/超长、`limit` 越界、`since` 不是日期 |
+| 401 | `UNAUTHORIZED` | 缺 token / token 过期 / 签名无效，带 `WWW-Authenticate: Bearer` |
+| 422 | （FastAPI 默认的 `detail` 数组） | 参数校验失败：`limit` 越界、`since` 不是日期 |
 | 500 | `INTERNAL_ERROR` | 表结构错误、SQL 写法错误等；堆栈只进日志 |
 | 503 | `DB_UNAVAILABLE` | 数据库连接/查询失败（如 MySQL 停服），响应带 `request_id`，提示稍后重试 |
 
@@ -219,12 +264,15 @@ mysql+pymysql://<user>:<password>@127.0.0.1:3306/docmeta?charset=utf8mb4
 一律在项目根目录用 `python -m scripts.xxx`（写成 `python scripts\xxx.py` 会报 `No module named 'app'`）：
 
 ```powershell
-python -m scripts.init_db       # 建表，可重复执行
-python -m scripts.sync_docs     # 把 data/inbox 下的文件登记入库：幂等 + 水位 + 断点
-python -m scripts.seed_meta     # 可选：造 10 万行用于 EXPLAIN 实验
-python -m scripts.bench_query   # 可选：打印查询的 EXPLAIN 与中位耗时
-python -m pytest tests -q       # 17 个用例，测试库独立
+python -m scripts.init_db             # 建表，可重复执行
+python -m scripts.sync_docs           # 把 data/inbox 下的文件登记入库：幂等 + 水位 + 断点
+python -m scripts.ingest_bank_rag     # 全量入库 100 份真实 PDF（798 块，约 62 秒，可重复执行）
+python -m scripts.seed_meta           # 可选：造 10 万行用于 EXPLAIN 实验
+python -m scripts.bench_query         # 可选：打印查询的 EXPLAIN 与中位耗时
+python -m pytest tests -q             # 23 个用例（含 6 个 JWT 安全单测），测试库独立
 ```
+
+`ingest_bank_rag` 从 `data/bank_rag_benchmark/documents/` 读取 PDF，从正文首页提取制度编号 / 版本 / 文件状态，写入 MySQL 与 Chroma 两边；重复执行不产生重复块（实测二次运行块数不变）。
 
 ### 时间口径
 
@@ -234,7 +282,7 @@ python -m pytest tests -q       # 17 个用例，测试库独立
 
 在解析服务之上还有一条本地 RAG 问答链路：文档切成带权限和页码的块 → 本地 BGE 模型向量化存入 Chroma → 提问时混合检索（向量 + BM25）并轻量重排 → 拼成带文件名和页码引用的答案。**断网可跑**（模型走本地缓存，生成用模板而非 LLM API），且部门权限在检索时就下推进查询，越权块不参与计算。
 
-代码在 `app/rag/`，每环一个独立模块（分块 / 嵌入 / 向量库 / 检索 / 混合 / 重排 / 生成），可单独替换。自建 30 条评测集测得 Recall@3 从纯向量 0.8667 提升到混合检索 0.9333。
+代码在 `app/rag/`，每环一个独立模块（分块 / 嵌入 / 向量库 / 检索 / 混合 / 重排 / 生成），可单独替换。自建 30 条评测集测得 Recall@3 从纯向量 0.8667 提升到混合检索 0.9333；换成 100 份真实制度 PDF + 450 条 Benchmark 案例后，平均 recall@5 为 77.1%、答案正确率 70.9%。
 
 ### 运行
 
@@ -242,12 +290,15 @@ RAG 的重依赖单独放 `requirements-rag.txt`，不进主 `requirements.txt`�
 
 ```powershell
 pip install -r requirements-rag.txt
-python -m scripts.ask "这份文档讲了什么"                    # 完整问答
-python -m scripts.ask "这份文档讲了什么" --dept D001        # 带部门权限过滤
-python -m scripts.eval_rag                                  # 跑评测集
+python -m scripts.ask "这份文档讲了什么"                    # 完整问答（CLI 传 --dept 做部门过滤）
+python -m scripts.eval_rag                                  # 自建 30 条评测集（三组 A/B）
+python -m scripts.eval_bank_rag                             # 450 条 Benchmark 全量评测
+python -m scripts.eval_version_ab                          # 版本识别三组对照实验
 ```
 
-无外网时设 `$env:HF_HUB_OFFLINE=1; $env:TRANSFORMERS_OFFLINE=1` 走本地模型缓存。
+`eval_bank_rag` 的"文档命中率"是**平均 recall@5**（450 条里 398 条标了多文档，按比例召回，比"命中任一算命中"严格）；`eval_version_ab` 对比"无过滤 / 只留现行有效 / 排除从未生效"三组，实测朴素的版本过滤反而掉 20 个百分点——题目问的恰是历史版本，过滤等于删答案。这些数字与失败模式都写在 `docs/` 下的评测记录里。
+
+无外网时设 `$env:HF_HUB_OFFLINE=1; $env:TRANSFORMERS_OFFLINE=1` 走本地模型缓存（代码里也已 `setdefault` 这两个变量）。
 
 ## 配置
 
@@ -263,9 +314,15 @@ max_file_size_mb: 50
 allowed_extensions: [".pdf", ".docx", ".txt", ".xlsx"]
 max_pdf_pages: 200
 database_url: "mysql+pymysql://<user>:<password>@127.0.0.1:3306/docmeta?charset=utf8mb4"
+jwt_secret: "dev-only-change-me-at-least-32-bytes"   # 生产必须换真随机密钥
+demo_users:                                          # 仅本地演示账号
+  - username: zhangsan
+    password: demo123
+    dept: D001
+    level: 1
 ```
 
-（实际文件里是本机学习账号，部署时换成环境变量注入。）环境变量可临时覆盖：`APP_LOG_LEVEL=DEBUG`、`APP_DEBUG=1`。
+（实际文件里是本机学习账号和演示密钥，会随仓库公开；**生产必须换成 bcrypt 哈希密码 + 环境变量注入的密钥**。）环境变量可临时覆盖：`APP_LOG_LEVEL=DEBUG`、`APP_DEBUG=1`。
 
 三条必须知道的行为（都踩过坑，见 `故障演练记录.md`）：
 
@@ -281,11 +338,13 @@ doc-parser/
 │   ├── main.py              # 应用组装：中间件、异常处理、/health、挂路由
 │   ├── api/
 │   │   ├── documents.py     # 接口层：白名单 → 流式限大小 → 调服务 → 临时文件清理
-│   │   └── meta.py          # 元数据查询：部门权限过滤在 SQL 层完成
+│   │   ├── meta.py          # 元数据查询：部门权限过滤在 SQL 层完成
+│   │   ├── auth.py          # POST /login：签发 JWT
+│   │   └── rag.py           # POST /ask：身份从 token 取，权限下推检索
 │   ├── db/
 │   │   └── session.py       # 连接池、SessionLocal、get_db
 │   ├── models/
-│   │   └── meta.py          # DocumentMeta / SyncState + 联合索引定义
+│   │   └── meta.py          # DocumentMeta / SyncState + 制度编号/版本/状态字段
 │   ├── repositories/
 │   │   └── meta_repo.py     # 所有 SQL 收在这里（查询 + 幂等 upsert）
 │   ├── services/
@@ -293,6 +352,7 @@ doc-parser/
 │   │   └── cleaner.py       # 清洗层：索引版 / 原文版双视图 + 可审计计数
 │   ├── core/
 │   │   ├── config.py        # 配置加载（YAML + 环境变量覆盖 + 默认值兜底）
+│   │   ├── security.py      # JWT 签发/校验、密码常量时间比较、当前用户依赖
 │   │   ├── errors.py        # 异常基类与错误码 → HTTP 状态映射
 │   │   └── logger.py        # 日志：控制台 + 按天切割文件 + rid 注入
 │   ├── utils/
@@ -310,11 +370,15 @@ doc-parser/
 ├── scripts/                 # init_db / sync_docs / seed_meta / bench_query / demo_injection
 │   ├── ask.py               # RAG 端到端问答 CLI
 │   ├── chunk_sample.py      # 分块验证与参数对比
-│   └── eval_rag.py          # 评测集 Recall@K（三组 A/B）
+│   ├── ingest_bank_rag.py   # 100 份真实 PDF 全量入库（编号/版本/状态从正文提取）
+│   ├── eval_rag.py          # 自建 30 条评测集 Recall@K（三组 A/B）
+│   ├── eval_bank_rag.py     # 450 条 Benchmark 评测（recall@5 / 答案正确率）
+│   ├── eval_version_ab.py   # 版本识别三组对照实验
+│   └── demo_auth_check.py   # JWT 端到端验收脚本
 ├── docs/
 │   ├── 慢查询优化记录.md     # 10 万行实测：37.65ms → 0.86ms
 │   └── db-runbook.md        # 客户运维一页纸
-├── tests/                   # 17 个用例：解析器 + 重试 + 数据层
+├── tests/                   # 23 个用例：解析器 + 重试 + 数据层 + JWT 安全
 ├── 故障演练记录.md           # 6 条人为故障的复现与加固记录
 ├── Dockerfile              # 离线部署镜像定义（python:3.11-slim，8 行）
 ├── requirements.txt        # 服务最小依赖
@@ -327,14 +391,14 @@ doc-parser/
 
 ```powershell
 python -m pytest tests -q
-# 17 passed in ~2.8s
+# 23 passed
 ```
 
-覆盖：第一周 12 条（TXT 的 GBK 解码、PDF 正常路径、DOCX 段落与表格、控制字符与全角空格清洗、清洗率计算、非法后缀拒绝；重试装饰器的瞬时失败后成功 / 耗尽后抛最后异常 / 不吞未注册异常 / 首次成功不 sleep / 退避上限 / 保留函数元数据）；第二周 5 条数据层用例（部门过滤、空部门返回空、时间过滤、`limit` 截断、按更新时间倒序）。幂等 `upsert_document` 目前靠脚本实测（`rowcount`：插入 1 / 同值 1 / 改值 2）与演练 9 的 1062 验证，尚未固化成自动化用例。
+覆盖：第一周 12 条（TXT 的 GBK 解码、PDF 正常路径、DOCX 段落与表格、控制字符与全角空格清洗、清洗率计算、非法后缀拒绝；重试装饰器的瞬时失败后成功 / 耗尽后抛最后异常 / 不吞未注册异常 / 首次成功不 sleep / 退避上限 / 保留函数元数据）；第二周 5 条数据层用例（部门过滤、空部门返回空、时间过滤、`limit` 截断、按更新时间倒序）；第五周 6 条 JWT 安全用例（缺 token 401、过期 token、错误签名、`alg=none` 伪造、缺 exp/sub 字段、正常登录往返）。幂等 `upsert_document` 目前靠脚本实测（`rowcount`：插入 1 / 同值 1 / 改值 2）与演练 9 的 1062 验证，尚未固化成自动化用例。
 
 测试使用独立的 `docmeta_test` 库，每个用例在事务里跑完即回滚，夹具结束时 `drop_all`——主库数据不受影响。测试账号需要 `CREATE, DROP, INDEX` 权限（生产账号 `docmeta` 库只需 CRUD，两者权限策略不同）。
 
-双视图不变式 `clean_for_index(text_verbatim) == text` 与“空文本 → 422”目前靠接口实测验证（见 `故障演练记录.md`），尚未固化成自动化用例——这是下一步要补的。RAG 侧另有 30 条评测集的检索质量评测（`python -m scripts.eval_rag`），不在 pytest 套件内。
+双视图不变式 `clean_for_index(text_verbatim) == text` 与“空文本 → 422”目前靠接口实测验证（见 `故障演练记录.md`），尚未固化成自动化用例——这是下一步要补的。RAG 侧另有 30 条自建评测集（`python -m scripts.eval_rag`）、450 条 Benchmark（`python -m scripts.eval_bank_rag`）与版本对照实验（`python -m scripts.eval_version_ab`），都不在 pytest 套件内。
 
 ## 设计取舍
 
@@ -375,7 +439,8 @@ NFKC 归一能让检索更准（全角标点折半角、`①`→`1`、`ﬁ`→`f
 - **`MAX_BYTES` 在 import 时计算**：改限额必须重启，热改不生效
 - **`rmtree(ignore_errors=True)` 无日志**：临时目录删不掉时不会留下任何痕迹
 - **端口冲突在启动生命周期之后才发现**：将来若在启动阶段加载模型/连库，会白跑一遍
-- **单机、无鉴权、无并发限制**：解析在事件循环里同步执行，大文件会阻塞其他请求；生产化需要线程池 / 任务队列
+- **单机、无并发限制**：解析在事件循环里同步执行，大文件会阻塞其他请求；生产化需要线程池 / 任务队列。已有 JWT 最小鉴权（演示账号明文存于 `config.yaml`，生产必须换 bcrypt + 环境变量）
+- **生成是离线模板、无 LLM**：答案由模板拼装并附证据引用，不会自由发挥；代价是"检索到相似文档但文档里没有答案"时无法拒答——450 条评测里 37 条拒答题正确率为 0%。这是当前架构的天花板（相似度 ≠ 可回答性），生产版需要 LLM 做证据充分性判断
 - **无 OCR**：扫描件（无文本层）目前只返回 422 并给出 `empty_page_ratio`
 - **DOCX 顺序失真**：段落与表格按类型分组返回，不是文档真实顺序；表格内容不进 `text`（详见 API 一节）
 - **水位不是正确性保证**：按 `mtime > last_mtime` 筛选，相同 mtime 的跨批次文件会被跳过（10 万行造数里实测 38 个重复 mtime）。挡重复的只有唯一键；彻底修需要复合游标 `(mtime, doc_key)` 并改表结构

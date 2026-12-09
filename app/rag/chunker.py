@@ -20,9 +20,21 @@ class Chunk:
     page: int              # 来源页码 → 溯源
     seq: int               # 该页内的块序号
     text: str              # 块正文（索引版 text）
+    # 以下三个是 Bank RAG Benchmark 引入的溯源字段；
+    # 用默认值是为了让旧的 chunk_sample.py 调用不传也能照常工作。
+    doc_no: str = ""                # 制度编号 A01 → 评测按编号比对"应命中文档"
+    version: str = ""               # 版本 V3.0 → 版本识别实验按版本过滤
+    source: str = "bank_rag_benchmark"  # 数据来源 → 答辩讲数据出处
+    # 文件状态（现行有效 / 已废止 / 现行有效（历史替代说明） / 征求意见稿）：
+    # 版本识别实验的核心字段。默认空串，旧调用（chunk_sample.py）不传照常工作。
+    file_status: str = ""
 
     def to_metadata(self) -> dict:
-        """存进向量库的 metadata（不含正文）。"""
+        """存进向量库的 metadata（不含正文）。
+
+        Chroma 的 metadata 只接受 str/int/float/bool，不接受 None，
+        所以可选字段一律用空字符串兜底，别把 None 传进去。
+        """
         return {
             "doc_key": self.doc_key,
             "filename": self.filename,
@@ -31,6 +43,10 @@ class Chunk:
             "security_level": self.security_level,
             "page": self.page,
             "seq": self.seq,
+            "doc_no": self.doc_no or "",
+            "version": self.version or "",
+            "source": self.source or "bank_rag_benchmark",
+            "file_status": self.file_status or "",
         }
 
 
@@ -79,8 +95,16 @@ def chunk_parsed(
     content_hash: str,
     chunk_size: int = 400,
     overlap: int = 60,
+    doc_no: str = "",
+    version: str = "",
+    source: str = "bank_rag_benchmark",
+    file_status: str = "",
 ) -> list[Chunk]:
-    """把 parse_by_suffix 的结果切成带元数据的 Chunk。"""
+    """把 parse_by_suffix 的结果切成带元数据的 Chunk。
+
+    后四个参数带默认值：旧调用（chunk_sample.py / 手册示例）不传也能跑；
+    ingest_bank_rag.py 从 PDF 正文解析后传进来，写进每个块的 metadata。
+    """
 
     # 1. 提取每页文本
     page_texts = [
@@ -125,6 +149,10 @@ def chunk_parsed(
                     page=page,
                     seq=seq,
                     text=piece,
+                    doc_no=doc_no,
+                    version=version,
+                    source=source,
+                    file_status=file_status,
                 )
             )
 

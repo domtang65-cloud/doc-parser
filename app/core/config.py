@@ -9,6 +9,17 @@ from pydantic import BaseModel
 BASE_DIR = Path(__file__).resolve().parents[2]
 
 
+class DemoUser(BaseModel):
+    """演示账号：块 7 只做最小鉴权闭环，不接用户表、不做密码哈希。
+
+    字段故意留一个 level（可见密级上限）：token 里带一个数字，检索时
+    才有"谁能看到内部文件"这条可讲的线；生产换成数据库里的用户记录。
+    """
+    password: str
+    dept: str
+    level: int = 1
+
+
 class AppConfig(BaseModel):
     name: str = "doc-parser"
     version: str = "0.1.0"
@@ -21,6 +32,14 @@ class AppConfig(BaseModel):
     database_url: str = (
         "mysql+pymysql://docapp:docapp123@127.0.0.1:3306/docmeta?charset=utf8mb4"
     )
+    # 鉴权：密钥与有效期放配置，演示账号写死在配置里并标注"演示用"
+    jwt_secret: str = "dev-only-change-me-at-least-32-bytes"
+    jwt_expire_minutes: int = 120
+    demo_users: dict[str, DemoUser] = {
+        "zhangsan": DemoUser(password="demo123", dept="D001", level=1),
+        "lisi": DemoUser(password="demo123", dept="D002", level=1),
+        "wangwu": DemoUser(password="demo123", dept="D900", level=2),
+    }
 
 
 def _load_yaml(path: Path) -> dict:
@@ -43,3 +62,6 @@ if os.getenv("APP_DEBUG"):
 # 必须在 session.py 的 create_engine 之前设置 —— 模块导入顺序保证了这一点。
 if os.getenv("APP_DATABASE_URL"):
     settings.database_url = os.getenv("APP_DATABASE_URL")
+# 容器/客户现场必须换掉演示密钥：APP_JWT_SECRET=xxx
+if os.getenv("APP_JWT_SECRET"):
+    settings.jwt_secret = os.getenv("APP_JWT_SECRET")

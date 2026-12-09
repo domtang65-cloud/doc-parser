@@ -53,6 +53,8 @@ async def handle_app_error(request: Request, exc: AppError):
             "details": exc.details,
             "request_id": rid,
         },
+        # 401 要带 WWW-Authenticate；其他异常没有这个属性，传 None 不会加头
+        headers=getattr(exc, "headers", None),
     )
 
 
@@ -130,4 +132,10 @@ app.include_router(documents_router)
 
 from app.api.meta import router as meta_router
 app.include_router(meta_router)
+
+from app.api.auth import router as auth_router
+app.include_router(auth_router)
+
+from app.api.rag import router as rag_router
+app.include_router(rag_router)
 

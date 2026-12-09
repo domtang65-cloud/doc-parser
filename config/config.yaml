@@ -12,3 +12,21 @@ allowed_extensions:
   - .xlsx
 max_pdf_pages: 200
 database_url: "mysql+pymysql://docapp:docapp123@127.0.0.1:3306/docmeta?charset=utf8mb4"
+
+# ---------- 鉴权（块 7：最小 JWT 闭环） ----------
+# 演示用！只用于本地验收，生产必须换成用户表 + 密码哈希，并把密钥走环境变量 APP_JWT_SECRET
+jwt_secret: "dev-only-change-me-at-least-32-bytes"
+jwt_expire_minutes: 120
+demo_users:
+  zhangsan:
+    password: demo123
+    dept: D001        # 成都
+    level: 1          # 可见密级上限
+  lisi:
+    password: demo123
+    dept: D002        # 上海
+    level: 1
+  wangwu:
+    password: demo123
+    dept: D900        # 总行
+    level: 2          # 能看"内部"文档

@@ -11,6 +11,7 @@ class DocumentMeta(Base):
     __tablename__ = "document_meta"
     __table_args__ = (
         Index("idx_dept_updated", "dept_code", "updated_at"),
+        Index("idx_doc_no_version", "doc_no", "version")
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
@@ -26,6 +27,13 @@ class DocumentMeta(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=datetime.now, onupdate=datetime.now
     )
+    doc_no: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    version: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    source: Mapped[str] = mapped_column(String(32), default="bank_rag_benchmark")
+    effective_date: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # 文件状态：现行有效 / 已废止 / 现行有效（历史替代说明）/ 征求意见稿。
+    # 注意和 status 区分：status 是同步流水线状态（pending/parsed），这是制度本身的法律效力。
+    file_status: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 class SyncState(Base):

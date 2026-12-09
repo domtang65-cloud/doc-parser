@@ -30,10 +30,14 @@ samples/tmp_dirty.txt
 错误本.md
 错误本_*.md
 面试素材.md
+项目讲稿_*.md
 测试记录_*.md
 docs/RAG评测记录.md
 docs/RAG踩坑记录.md
+docs/Bank_RAG评测记录.md
+docs/版本识别实验记录.md
 手册/
+场景设定.md
 
 # 系统文件
 .DS_Store
