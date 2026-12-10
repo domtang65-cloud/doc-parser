@@ -31,11 +31,15 @@ if str(BASE_DIR) not in sys.path:
 
 from app.rag.generator import build_answer
 from app.rag.hybrid import hybrid_search
-from app.rag.reranker import rerank
+from app.rag.reranker import rerank as rule_rerank
 from app.rag.vectorstore import count as vs_count
 
 XLSX = BASE_DIR / "data" / "bank_rag_benchmark" / "bank-rag-benchmark-test-cases.xlsx"
 DUMP = BASE_DIR / "data" / "eval_bank_rag_badcases.jsonl"
+# ---- 实验开关：默认值 = 已推送基线，不带环境变量跑必须复现基线 ----
+CAND_MULT = int(os.getenv("RAG_CAND_MULT", "4"))
+RERANKER = os.getenv("RAG_RERANKER", "rule").lower()
+MAX_CHUNKS_PER_DOC = int(os.getenv("RAG_MAX_CHUNKS_PER_DOC", "0"))  # 0 = 不提前去重（保基线）
 
 PAT_DOC = re.compile(r"^A\d+")
 PAT_BEHAVIOR = re.compile(r"【预期行为】\s*([^\n【]*)")
@@ -99,6 +103,34 @@ def score_answer(answer: str, behavior: str, standard: str, thr: float):
     return coverage >= thr, "answer", coverage
 
 
+def dedupe_per_doc(hits: list[dict], max_per_doc: int) -> list[dict]:
+    """候选池里每份文档只留前 N 个块（按传入顺序 = 混合检索分数从高到低）。
+
+    默认 0 原样返回，保证不带环境变量时与基线完全一致。
+    注意：本流水线已有"文档级聚合"，这个函数在规则重排下不会改变 top-5 文档集合
+    （只删次要块、不新增文档），保留它是为了把"试过但没效"变成可复现证据。
+    """
+    if max_per_doc <= 0:
+        return hits
+    kept: list[dict] = []
+    seen: dict[str, int] = {}
+    for h in hits:
+        dn = h["metadata"].get("doc_no") or h["metadata"].get("doc_key", "")
+        if seen.get(dn, 0) >= max_per_doc:
+            continue
+        seen[dn] = seen.get(dn, 0) + 1
+        kept.append(h)
+    return kept
+
+
+def rerank_by_switch(query: str, hits: list[dict]) -> list[dict]:
+    """按 RAG_RERANKER 选实现；bge 只在显式开启时导入，默认路径不加载模型。"""
+    if RERANKER == "bge":
+        from app.rag.reranker_bge import rerank_bge
+        return rerank_bge(query, hits)
+    return rule_rerank(query, hits)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=0, help="只评测前 N 条（0=全量 450）")
@@ -124,7 +156,7 @@ def main() -> None:
         df = df.groupby("问题类型", group_keys=False).head(args.sample)
     if args.limit > 0:
         df = df.head(args.limit)
-    print(f"评测集：{len(df)} 条 | K={args.k} | 覆盖门槛={args.cov} | 拒答阈值={args.min_sim}")
+    print(f"实验配置：候选倍数={CAND_MULT} 重排={RERANKER} 每文档最多={MAX_CHUNKS_PER_DOC or '不限制'}")
 
     stats = defaultdict(lambda: {"n": 0, "recall": 0.0, "hit": 0, "ans_n": 0, "ans_ok": 0,
                                  "ref_n": 0, "ref_ok": 0, "clr_n": 0})
@@ -138,7 +170,10 @@ def main() -> None:
         gold = gold_docs(getattr(row, "应命中文档"))
         behavior, standard = parse_expected(getattr(row, "预期答案"))
 
-        hits = rerank(query, hybrid_search(query, top_k=args.k * 4))
+        # 候选池：扩倍数召回 → 可选按文档压块 → 重排 → 文档级聚合取前 K 份
+        pool = hybrid_search(query, top_k=args.k * CAND_MULT)
+        pool = dedupe_per_doc(pool, MAX_CHUNKS_PER_DOC)
+        hits = rerank_by_switch(query, pool)
         # 文档级聚合：同一份 PDF 的多个块只算一个名次，避免一份文档占满 top-K
         doc_order: list[str] = []
         for h in hits:
